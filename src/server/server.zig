@@ -319,6 +319,11 @@ pub fn Blocking(comptime H: type) type {
         buffer_provider: *buffer.Provider,
         compression: ?Compression,
 
+        // Connection threads started by run() that haven't exited yet.
+        // shutdown() waits for this to reach 0: a thread can still be using
+        // self (e.g. not yet registered with conn_manager) after run() returns.
+        threads: std.atomic.Value(usize) = .init(0),
+
         const Timeout = struct {
             sec: u32,
             timeval: [@sizeOf(posix.timeval)]u8,
@@ -373,7 +378,9 @@ pub fn Blocking(comptime H: type) type {
                 };
                 log.debug("({f}) connected", .{address});
 
+                _ = self.threads.fetchAdd(1, .monotonic);
                 const thread = std.Thread.spawn(.{}, Self.handleConnection, .{ self, socket, address, ctx }) catch |err| {
+                    _ = self.threads.fetchSub(1, .release);
                     posix.close(socket);
                     log.err("({f}) failed to spawn connection thread: {}", .{ address, err });
                     continue;
@@ -385,6 +392,8 @@ pub fn Blocking(comptime H: type) type {
         // Called in a thread started above in listen.
         // Wrapper around _handleConnection so that we can handle erros
         fn handleConnection(self: *Self, socket: posix.socket_t, address: posix.Address, ctx: anytype) void {
+            // Last thing this thread does with self.
+            defer _ = self.threads.fetchSub(1, .release);
             self._handleConnection(socket, address, ctx) catch |err| {
                 log.err("({f}) uncaught error in connection handler: {}", .{ address, err });
             };
@@ -393,7 +402,11 @@ pub fn Blocking(comptime H: type) type {
         fn _handleConnection(self: *Self, socket: posix.socket_t, address: posix.Address, ctx: anytype) !void {
             const io = self.io;
             const conn_manager = &self.conn_manager;
-            const hc = try conn_manager.create(socket, address.toIOAddress(), timestamp(io));
+            const hc = conn_manager.create(socket, address.toIOAddress(), timestamp(io)) catch |err| {
+                posix.close(socket);
+                // accepted just as the server was stopping: nothing to report
+                return if (err == error.ShuttingDown) {} else err;
+            };
 
             {
                 // Do our handshake
@@ -445,14 +458,32 @@ pub fn Blocking(comptime H: type) type {
             }
         }
 
+        // Closes the socket and frees the connection.
         fn cleanupConn(self: *Self, hc: *HandlerConn(H)) void {
             hc.conn.closeSocket();
+            self.conn_manager.cleanup(hc);
+        }
+
+        // Frees the connection but leaves the socket alone, for when the
+        // caller still owns it.
+        fn releaseConn(self: *Self, hc: *HandlerConn(H)) void {
             self.conn_manager.cleanup(hc);
         }
 
         fn shutdown(self: *Self) void {
             var conn_manager = &self.conn_manager;
             conn_manager.shutdown(self);
+
+            // Wait for every connection thread we started to exit; the caller is
+            // about to free what they use. conn_manager refuses new connections
+            // now, and the ones it had were shut down, so they're on their way out.
+            var waited_ms: usize = 0;
+            while (self.threads.load(.acquire) != 0) : (waited_ms += 10) {
+                if (waited_ms == 1000) {
+                    log.warn("waiting for {d} connection thread(s) to exit", .{self.threads.load(.monotonic)});
+                }
+                self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
 
             // wait up to 1 second for every connection to cleanly shutdown
             var i: usize = 0;
@@ -465,8 +496,13 @@ pub fn Blocking(comptime H: type) type {
         }
 
         // called for each hc when shutting down
+        // Each connection is owned by a thread that's still running (see
+        // shutdown()), so only wake it up: its read fails, and it cleans up the
+        // connection (closing the handler and the socket) itself. Closing either
+        // here would pull them out from under it. shutdownSocket, unlike a raw
+        // posix.shutdown, is safe if that thread already closed the socket.
         fn shutdownCleanup(_: *Self, hc: *HandlerConn(H)) void {
-            posix.shutdown(hc.socket, .recv) catch {};
+            hc.conn.shutdownSocket();
         }
     };
 }
@@ -661,7 +697,10 @@ fn NonBlocking(comptime H: type, comptime C: type) type {
                         _ = try posix.fcntl(socket, posix.F.SETFL, flags & ~nonblocking);
                     }
                 }
-                const hc = try self.base.newConn(socket, address.toIOAddress(), now);
+                const hc = self.base.newConn(socket, address.toIOAddress(), now) catch |err| {
+                    posix.close(socket);
+                    return err;
+                };
                 self.loop.monitorRead(hc, false) catch |err| {
                     self.base.cleanupConn(hc);
                     return err;
@@ -816,12 +855,24 @@ fn NonBlockingBase(comptime H: type, comptime MANAGE_HS: bool) type {
             return ok;
         }
 
+        // Closes the socket and frees the connection.
         fn cleanupConn(self: *Self, hc: *HandlerConn(H)) void {
+            hc.conn.closeSocket();
+            self.releaseConn(hc);
+        }
+
+        // Frees the connection but leaves the socket alone, for when the
+        // caller still owns it.
+        fn releaseConn(self: *Self, hc: *HandlerConn(H)) void {
             const io = self.io;
             {
                 hc.cleanup.lockUncancelable(io);
                 defer hc.cleanup.unlock(io);
                 if (hc.reader) |*reader| {
+                    // Releases whatever the reader holds beyond its static
+                    // buffer (a large buffer, a fragmented message, ...), since
+                    // conn_manager.cleanup can't once reader is null.
+                    reader.deinit();
                     if (self.small_buffer_pool) |*sbp| {
                         sbp.release(reader.static);
                     } else {
@@ -839,16 +890,27 @@ fn NonBlockingBase(comptime H: type, comptime MANAGE_HS: bool) type {
         }
 
         // called for each hc when shutting down
+        // Only safe once nothing else can be using hc: the thread pool has to
+        // be drained first.
         fn shutdownCleanup(self: *Self, hc: *HandlerConn(H)) void {
             const io = self.io;
-            hc.cleanup.lockUncancelable(io);
-            defer hc.cleanup.unlock(io);
-            if (hc.reader) |*reader| {
-                if (self.small_buffer_pool == null) {
-                    self.allocator.free(reader.static);
+            {
+                hc.cleanup.lockUncancelable(io);
+                defer hc.cleanup.unlock(io);
+                if (comptime std.meta.hasFn(H, "close")) {
+                    if (hc.handler) |*h| {
+                        h.close();
+                        hc.handler = null;
+                    }
                 }
-                hc.reader = null;
+                if (hc.reader) |*reader| {
+                    if (self.small_buffer_pool == null) {
+                        self.allocator.free(reader.static);
+                    }
+                    hc.reader = null;
+                }
             }
+            hc.conn.closeSocket();
         }
     };
 }
@@ -1055,8 +1117,18 @@ pub fn Worker(comptime H: type) type {
             return self.worker.conn_manager.create(socket, address, now);
         }
 
+        // Closes the connection's socket and frees the connection. Used once
+        // setupConnection has succeeded as the socket then belongs to worker
+        // from that point on
         pub fn cleanupConn(self: *Self, hc: *HandlerConn(H)) void {
             self.worker.cleanupConn(hc);
+        }
+
+        // Free the connection without touching the socket. Used before
+        // setupConnection has succeeded. The caller still owns (and is
+        // responsible for closing) the socket
+        pub fn releaseConn(self: *Self, hc: *HandlerConn(H)) void {
+            self.worker.releaseConn(hc);
         }
 
         pub fn canCompress(self: *const Self) bool {
@@ -1160,6 +1232,9 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
         pool: std.heap.MemoryPool(HandlerConn(H)),
         compression: ?Compression,
         compression_pool: std.heap.MemoryPool(Conn.Compression),
+        // Set, under lock, by shutdown. After that, create refuses connections:
+        // one registered later would never be shut down.
+        stopping: bool = false,
 
         const Self = @This();
 
@@ -1197,12 +1272,17 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
             return self.active.len + self.pending.len;
         }
 
+        // Doesn't take ownership of socket on error: the caller still has to
+        // close it.
         pub fn create(self: *Self, socket: posix.socket_t, address: Io.net.IpAddress, now: u32) !*HandlerConn(H) {
             const io = self.io;
-            errdefer posix.close(socket);
 
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
+
+            if (self.stopping) {
+                return error.ShuttingDown;
+            }
 
             const hc = try self.pool.create(self.allocator);
             hc.* = .{
@@ -1329,8 +1409,9 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
 
-            shutdownList(io, self.active.head, worker);
-            shutdownList(io, self.pending.head, worker);
+            self.stopping = true;
+            shutdownList(self.active.head, worker);
+            shutdownList(self.pending.head, worker);
         }
 
         // This is sloppy and leaves things in an unrecoverable state. To keep
@@ -1338,21 +1419,12 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
         // but that does a bunch of things we don't need if we know that we're
         // shutting down - like returning data to the pools, and popping items
         // out of the list.
-        fn shutdownList(io: Io, head: ?*HandlerConn(H), worker: anytype) void {
+        fn shutdownList(head: ?*HandlerConn(H), worker: anytype) void {
             var next_node = head;
             while (next_node) |hc| {
-                if (comptime std.meta.hasFn(H, "close")) {
-                    hc.cleanup.lockUncancelable(io);
-                    defer hc.cleanup.unlock(io);
-                    if (hc.handler) |*h| {
-                        h.close();
-                        hc.handler = null;
-                    }
-                }
-
+                // What's safe to do here depends on the worker: see the
+                // shutdownCleanup of each.
                 worker.shutdownCleanup(hc);
-                const conn = &hc.conn;
-                conn.closeSocket();
                 next_node = hc.next;
             }
         }
@@ -2167,6 +2239,63 @@ const close_later = struct {
     var conn = std.atomic.Value(?*Conn).init(null);
     var handler_closed = std.atomic.Value(bool).init(false);
 };
+
+fn isOpenFd(fd: posix.fd_t) bool {
+    return std.c.fcntl(fd, posix.F.GETFD) != -1;
+}
+
+test "Worker: cleanupConn closes the socket and frees a partial message" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+
+    var state = try WorkerState.init(t.io, t.allocator, .{
+        .max_message_size = 1024,
+        .buffers = .{ .small_size = 32, .large_size = 64, .large_pool = 1 },
+    });
+    defer state.deinit();
+
+    var worker = try Worker(TestHandler).init(t.io, t.allocator, &state);
+    defer worker.deinit();
+
+    var pair = t.SocketPair.init(.{});
+    defer pair.deinit();
+
+    const socket = pair.server.socket.handle;
+    const hc = try worker.createConn(socket, pair.server.socket.address, 0);
+    hc.handler = .{ .conn = &hc.conn };
+
+    // The start of a 512 byte binary message: more than both the small and
+    // the large buffers, so the reader allocates a dynamic buffer for it.
+    const partial_payload: [100]u8 = @splat('a');
+    const frame = [_]u8{ 0x82, 0x80 | 126, 0x02, 0x00, 0, 0, 0, 0 } ++ partial_payload;
+    pair.writer.buf.appendSlice(t.allocator, &frame) catch unreachable;
+    pair.sendBuf();
+
+    var thread_buf: [256]u8 = undefined;
+    try t.expectEqual(true, worker.worker.dataAvailable(hc, &thread_buf));
+    try t.expectEqual(true, hc.reader.?.buf.type == .dynamic);
+
+    // the testing allocator fails the test if the reader's buffer leaked
+    worker.cleanupConn(hc);
+    try t.expectEqual(false, isOpenFd(socket));
+}
+
+test "Worker: releaseConn leaves the socket open" {
+    var state = try WorkerState.init(t.io, t.allocator, .{});
+    defer state.deinit();
+
+    var worker = try Worker(TestHandler).init(t.io, t.allocator, &state);
+    defer worker.deinit();
+
+    var pair = t.SocketPair.init(.{});
+    defer pair.deinit();
+
+    const socket = pair.server.socket.handle;
+    defer posix.close(socket);
+
+    const hc = try worker.createConn(socket, pair.server.socket.address, 0);
+    worker.releaseConn(hc);
+    try t.expectEqual(true, isOpenFd(socket));
+}
 
 test "Conn: close from a thread that doesn't own the connection" {
     const stream = try testStream(true);
