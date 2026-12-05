@@ -1545,13 +1545,11 @@ pub const Conn = struct {
         const header = proto.writeFrameHeader(&buf, op_code, payload.len, compressed);
 
         if (payload.len == 0) {
-            const io = self.io;
-            var writer = self.stream.writer(io, &.{});
-
             // no body, just write the header
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            return writer.interface.writeAll(header);
+            var vec = [1]posix.iovec_const{
+                .{ .len = header.len, .base = header.ptr },
+            };
+            return self.writeAllIOVec(&vec);
         }
 
         var vec = [2]posix.iovec_const{
@@ -1563,15 +1561,25 @@ pub const Conn = struct {
     }
 
     pub fn writeFramed(self: *Conn, data: []const u8) !void {
-        const io = self.io;
-        var writer = self.stream.writer(io, &.{});
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-
-        try writer.interface.writeAll(data);
+        var vec = [1]posix.iovec_const{
+            .{ .len = data.len, .base = data.ptr },
+        };
+        return self.writeAllIOVec(&vec);
     }
 
+    // All socket writes go through here, using posix rather than Io: Zig's Io
+    // treats EAGAIN on a socket write as a bug, but it's how a write past
+    // SO_SNDTIMEO fails.
+    // A failed write may have sent part of a frame, which leaves the stream
+    // unusable, so the connection is shut down.
     fn writeAllIOVec(self: *Conn, vec: []posix.iovec_const) !void {
+        self._writeAllIOVec(vec) catch |err| {
+            self.shutdownSocket();
+            return if (err == error.WouldBlock) error.Timeout else err;
+        };
+    }
+
+    fn _writeAllIOVec(self: *Conn, vec: []posix.iovec_const) !void {
         const io = self.io;
         const socket = self.stream.socket.handle;
 
