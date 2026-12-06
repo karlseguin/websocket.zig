@@ -1718,11 +1718,11 @@ fn _handleHandshake(comptime H: type, worker: anytype, hc: *HandlerConn(H), ctx:
     }
 
     state.len = len + n;
-    var handshake = Handshake.parse(state) catch |err| {
+    var handshake = (Handshake.parse(state) catch |err| {
         log.debug("({f}) error parsing handshake: {}", .{ conn.address, err });
         respondToHandshakeError(conn, err);
         return .{ false, false };
-    } orelse {
+    }) orelse {
         // we need more data
         return .{ false, true };
     };
@@ -1784,7 +1784,7 @@ fn _handleClientData(comptime H: type, hc: *HandlerConn(H), allocator: Allocator
 
     const handler = &hc.handler.?;
     while (true) {
-        const has_more, const message = reader.read() catch |err| {
+        const has_more, const message = (reader.read() catch |err| {
             switch (err) {
                 error.LargeControl => conn.writeFramed(CLOSE_PROTOCOL_ERROR) catch {},
                 error.ReservedFlags => conn.writeFramed(CLOSE_PROTOCOL_ERROR) catch {},
@@ -1794,7 +1794,7 @@ fn _handleClientData(comptime H: type, hc: *HandlerConn(H), allocator: Allocator
             }
             log.debug("({f}) invalid websocket packet: {}", .{ conn.address, err });
             return false;
-        } orelse {
+        }) orelse {
             // everything is fine, we just need more data
             return true;
         };

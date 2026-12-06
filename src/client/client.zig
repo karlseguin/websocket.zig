@@ -396,10 +396,10 @@ pub const Client = struct {
         try self.readTimeout(0);
 
         while (true) {
-            const message = self.read() catch |err| switch (err) {
+            const message = (self.read() catch |err| switch (err) {
                 error.Closed => return,
                 else => return err,
-            } orelse unreachable;
+            }) orelse unreachable;
 
             const message_type = message.type;
             defer reader.done(message_type);
@@ -441,10 +441,10 @@ pub const Client = struct {
         while (true) {
             // try to read a message from our buffer first, before trying to
             // get more data from the socket.
-            const has_more, const message = reader.read() catch |err| {
+            const has_more, const message = (reader.read() catch |err| {
                 self.close(.{ .code = 1002 }) catch unreachable;
                 return err;
-            } orelse {
+            }) orelse {
                 reader.fill(stream) catch |err| switch (err) {
                     error.WouldBlock => return null,
                     error.Closed, error.ConnectionResetByPeer, error.BrokenPipe, error.NotOpenForReading => {

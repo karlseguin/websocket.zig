@@ -221,8 +221,8 @@ pub const Reader = struct {
                 // At this point, we're sure that we have at least enough bytes to know
                 // the total length of the message.
                 var ml = switch (length_of_len) {
-                    2 => @as(u16, @intCast(buf[3])) | @as(u16, @intCast(buf[2])) << 8,
-                    8 => @as(u64, @intCast(buf[9])) | @as(u64, @intCast(buf[8])) << 8 | @as(u64, @intCast(buf[7])) << 16 | @as(u64, @intCast(buf[6])) << 24 | @as(u64, @intCast(buf[5])) << 32 | @as(u64, @intCast(buf[4])) << 40 | @as(u64, @intCast(buf[3])) << 48 | @as(u64, @intCast(buf[2])) << 56,
+                    2 => @as(u16, @intCast(buf[3])) | (@as(u16, @intCast(buf[2])) << 8),
+                    8 => @as(u64, @intCast(buf[9])) | (@as(u64, @intCast(buf[8])) << 8) | (@as(u64, @intCast(buf[7])) << 16) | (@as(u64, @intCast(buf[6])) << 24) | (@as(u64, @intCast(buf[5])) << 32) | (@as(u64, @intCast(buf[4])) << 40) | (@as(u64, @intCast(buf[3])) << 48) | (@as(u64, @intCast(buf[2])) << 56),
                     else => buf[1] & 127,
                 } + length_of_len + 2; // + 2 for the 2 byte prefix
 
