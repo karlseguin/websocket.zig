@@ -15,7 +15,7 @@ const UnexpectedError = std.posix.UnexpectedError;
 const GetLastError = std_windows.GetLastError;
 
 pub fn unexpectedWSAError(err: ws2_32.WinsockError) UnexpectedError {
-    return std_windows.unexpectedError(@as(Win32Error, @enumFromInt(@intFromEnum(err))));
+    return std_windows.unexpectedError(@as(Win32Error, @fromBackingInt(@intCast(@backingInt(err)))));
 }
 
 pub fn WSASocketW(
@@ -66,7 +66,7 @@ fn WSAStartup(majorVersion: u8, minorVersion: u8) !ws2_32.WSADATA {
     var wsadata: ws2_32.WSADATA = undefined;
     return switch (ws2_32.WSAStartup((@as(WORD, minorVersion) << 8) | majorVersion, &wsadata)) {
         0 => wsadata,
-        else => |err_int| switch (@as(ws2_32.WinsockError, @enumFromInt(@as(u16, @intCast(err_int))))) {
+        else => |err_int| switch (@as(ws2_32.WinsockError, @fromBackingInt(@intCast(@as(u16, @intCast(err_int)))))) {
             .WSASYSNOTREADY => return error.SystemNotAvailable,
             .WSAVERNOTSUPPORTED => return error.VersionNotSupported,
             .WSAEINPROGRESS => return error.BlockingOperationInProgress,

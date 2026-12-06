@@ -89,14 +89,16 @@ fn connectAddrTimeout(addr: Io.net.IpAddress, timeout_ms: u32) ConnectAddrError!
             .port = std.mem.nativeToBig(u16, a.port),
             .addr = @bitCast(a.bytes),
         } },
-        .ip6 => |a| .{ .in6 = .{
-            .port = std.mem.nativeToBig(u16, a.port),
-            .flowinfo = a.flow,
-            .addr = a.bytes,
-            // Required for link-local (fe80::) addresses to pick the right
-            // interface; Interface.none has index 0.
-            .scope_id = a.interface.index,
-        } },
+        .ip6 => |a| .{
+            .in6 = .{
+                .port = std.mem.nativeToBig(u16, a.port),
+                .flowinfo = a.flow,
+                .addr = a.bytes,
+                // Required for link-local (fe80::) addresses to pick the right
+                // interface; Interface.none has index 0.
+                .scope_id = a.interface.index,
+            },
+        },
     };
 
     const sock_type = posix.SOCK.STREAM | posix.NONBLOCK | posix.CLOEXEC;
@@ -122,7 +124,7 @@ fn connectAddrTimeout(addr: Io.net.IpAddress, timeout_ms: u32) ConnectAddrError!
                 .SUCCESS => {},
                 else => return error.ConnectFailed,
             }
-            if (so_err != 0) return switch (@as(std.posix.E, @enumFromInt(so_err))) {
+            if (so_err != 0) return switch (@as(std.posix.E, @fromBackingInt(@intCast(so_err)))) {
                 .CONNREFUSED => error.ConnectionRefused,
                 .TIMEDOUT => error.ConnectTimeout,
                 .HOSTUNREACH, .NETUNREACH => error.NetworkUnreachable,
@@ -928,6 +930,15 @@ const HandShakeReply = struct {
 
             pos += n;
             while (std.mem.indexOfScalar(u8, buf[line_start..pos], '\r')) |relative_end| {
+                const lf = line_start + relative_end + 1;
+                if (lf == pos) {
+                    // \r is the last byte we have, wait for the \n
+                    break;
+                }
+                if (buf[lf] != '\n') {
+                    return error.InvalidHandshakeResponse;
+                }
+
                 if (relative_end == 0) {
                     if (complete_response != 15) {
                         return error.InvalidHandshakeResponse;
@@ -1193,6 +1204,38 @@ test "Client: handshake" {
         defer client.deinit();
         try client.handshake("/", .{});
         try t.expectEqual(50, client._reader.pos);
+    }
+}
+
+test "Client: handshake fragmented reads" {
+    const OneByteStream = struct {
+        data: []const u8,
+        pos: usize = 0,
+
+        fn read(self: *@This(), buf: []u8) !usize {
+            if (self.pos == self.data.len) return 0;
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            return 1;
+        }
+
+        fn readTimeout(_: *@This(), _: u32) !void {}
+    };
+
+    const key = "1234567890123456";
+    const opts = Client.HandshakeOpts{};
+    {
+        var stream = OneByteStream{ .data = "HTTP/1.1 101 Switching Protocol\r\nupgrade: WebSocket\r\nConnection: UPGRADE\r\nSec-Websocket-Accept: aAR+t2kUm3m3YJE8CgokD9y0Zv4=\r\n\r\nover" };
+        var buf: [512]u8 = undefined;
+        const res = try HandShakeReply.read(t.io, &buf, key, &opts, false, &stream);
+        try t.expectEqual(0, res.over_read);
+    }
+
+    {
+        // \r not followed by \n
+        var stream = OneByteStream{ .data = "HTTP/1.1 101 Switching Protocol\rXupgrade: WebSocket\r\n\r\n" };
+        var buf: [512]u8 = undefined;
+        try t.expectError(error.InvalidHandshakeResponse, HandShakeReply.read(t.io, &buf, key, &opts, false, &stream));
     }
 }
 
