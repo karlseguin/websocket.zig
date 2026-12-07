@@ -212,11 +212,17 @@ pub const Reader = struct {
                     return null;
                 }
 
+                if (length_of_len == 8 and buf[2] & 0x80 != 0) {
+                    // The MSB of a 64-bit length MUST be 0. Rejecting it also
+                    //  ensures adding the header size can't overflow our u64
+                    return error.TooLarge;
+                }
+
                 // At this point, we're sure that we have at least enough bytes to know
                 // the total length of the message.
                 var ml = switch (length_of_len) {
-                    2 => @as(u16, @intCast(buf[3])) | @as(u16, @intCast(buf[2])) << 8,
-                    8 => @as(u64, @intCast(buf[9])) | @as(u64, @intCast(buf[8])) << 8 | @as(u64, @intCast(buf[7])) << 16 | @as(u64, @intCast(buf[6])) << 24 | @as(u64, @intCast(buf[5])) << 32 | @as(u64, @intCast(buf[4])) << 40 | @as(u64, @intCast(buf[3])) << 48 | @as(u64, @intCast(buf[2])) << 56,
+                    2 => @as(u16, @intCast(buf[3])) | (@as(u16, @intCast(buf[2])) << 8),
+                    8 => @as(u64, @intCast(buf[9])) | (@as(u64, @intCast(buf[8])) << 8) | (@as(u64, @intCast(buf[7])) << 16) | (@as(u64, @intCast(buf[6])) << 24) | (@as(u64, @intCast(buf[5])) << 32) | (@as(u64, @intCast(buf[4])) << 40) | (@as(u64, @intCast(buf[3])) << 48) | (@as(u64, @intCast(buf[2])) << 56),
                     else => buf[1] & 127,
                 } + length_of_len + 2; // + 2 for the 2 byte prefix
 
@@ -637,6 +643,25 @@ test "Reader: read too large" {
     var reader = testReader(.{ .max = 16, .static = 16 });
     defer reader.deinit();
     try t.expectError(error.TooLarge, testRead(&reader, pair));
+}
+
+test "Reader: 64-bit length with the most significant bit set" {
+    defer t.reset();
+
+    // the largest lengths used to overflow when the header size was added
+    for ([_]u8{ 0xFF, 0x80 }) |msb| {
+        var pair = t.SocketPair.init(.{});
+        defer pair.deinit();
+        defer pair.server.close(t.io);
+
+        // FIN+text, masked, 64-bit length, mask key
+        pair.writer.buf.appendSlice(t.allocator, &.{ 0x81, 0x80 | 127, msb, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 }) catch unreachable;
+        pair.sendBuf();
+
+        var reader = testReader(.{});
+        defer reader.deinit();
+        try t.expectError(error.TooLarge, testRead(&reader, pair));
+    }
 }
 
 test "Reader: read too large over multiple fragments" {

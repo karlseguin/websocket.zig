@@ -58,8 +58,8 @@ test "frameText" {
     }
 
     {
-        const msg = &@as([130]u8, @splat('A'));
-        const framed = frameText(msg);
+        const msg: [130]u8 = @splat('A');
+        const framed = frameText(&msg);
 
         try t.expectEqual(134, framed.len);
 
@@ -87,7 +87,7 @@ test "frameBin" {
     }
 
     {
-        const msg = @as([130]u8, @splat('A'));
+        const msg: [130]u8 = @splat('A');
         const framed = frameBin(&msg);
 
         try t.expectEqual(134, framed.len);

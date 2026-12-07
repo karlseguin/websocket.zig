@@ -39,6 +39,10 @@ pub fn main(init: std.process.Init) !void {
 
     Printer.fmt("\r\x1b[0K", .{}); // beginning of line and clear to end of line
 
+    var after_each: std.ArrayList(std.builtin.TestFn) = .empty;
+    defer after_each.deinit(allocator);
+
+    initTestAllocator();
     for (builtin.test_functions) |t| {
         if (isSetup(t)) {
             t.func() catch |err| {
@@ -46,10 +50,14 @@ pub fn main(init: std.process.Init) !void {
                 return err;
             };
         }
+        if (isAfterEach(t)) {
+            try after_each.append(allocator, t);
+        }
     }
+    _ = std.testing.allocator_instance.deinit();
 
     for (builtin.test_functions) |t| {
-        if (isSetup(t) or isTeardown(t)) {
+        if (isSetup(t) or isTeardown(t) or isAfterEach(t)) {
             continue;
         }
 
@@ -76,8 +84,13 @@ pub fn main(init: std.process.Init) !void {
         };
 
         current_test = friendly_name;
-        std.testing.allocator_instance = .init(init.gpa, .{});
+        initTestAllocator();
         const result = t.func();
+
+        for (after_each.items) |ae| {
+            try ae.func();
+        }
+
         current_test = null;
 
         const ns_taken = slowest.endTiming(io, friendly_name);
@@ -115,6 +128,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    initTestAllocator();
     for (builtin.test_functions) |t| {
         if (isTeardown(t)) {
             t.func() catch |err| {
@@ -282,10 +296,23 @@ fn isUnnamed(t: std.builtin.TestFn) bool {
     return true;
 }
 
+// std.testing.allocator_instance is undefined until initialized, and
+// beforeAll/afterAll use it too, not just the tests.
+fn initTestAllocator() void {
+    std.testing.allocator_instance = .init(std.heap.page_allocator, .{
+        .canary = 0xc3a701ba,
+        .check_write_after_free = true,
+    });
+}
+
 fn isSetup(t: std.builtin.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:beforeAll");
 }
 
 fn isTeardown(t: std.builtin.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:afterAll");
+}
+
+fn isAfterEach(t: std.builtin.TestFn) bool {
+    return std.mem.endsWith(u8, t.name, "tests:afterEach");
 }
