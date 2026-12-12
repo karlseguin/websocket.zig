@@ -458,8 +458,10 @@ pub fn Blocking(comptime H: type) type {
             }
         }
 
-        // Closes the socket and frees the connection.
+        // Closes the handler, then the socket, and frees the connection.
+        // The handler goes first: see ConnManager.closeHandler.
         fn cleanupConn(self: *Self, hc: *HandlerConn(H)) void {
+            self.conn_manager.closeHandler(hc);
             hc.conn.closeSocket();
             self.conn_manager.cleanup(hc);
         }
@@ -855,8 +857,10 @@ fn NonBlockingBase(comptime H: type, comptime MANAGE_HS: bool) type {
             return ok;
         }
 
-        // Closes the socket and frees the connection.
+        // Closes the handler, then the socket, and frees the connection.
+        // The handler goes first: see ConnManager.closeHandler.
         fn cleanupConn(self: *Self, hc: *HandlerConn(H)) void {
+            self.conn_manager.closeHandler(hc);
             hc.conn.closeSocket();
             self.releaseConn(hc);
         }
@@ -1342,6 +1346,19 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
             self.pending.insert(hc);
         }
 
+        // The handler's close() tells the app to stop using the Conn, so it
+        // has to run while the socket is still open. If the socket were closed
+        // first, a write the app makes in the meantime (say, a broadcast from
+        // another thread) could land on whatever reuses the fd number.
+        fn closeHandler(_: *Self, hc: *HandlerConn(H)) void {
+            if (hc.handler) |*h| {
+                if (comptime std.meta.hasFn(H, "close")) {
+                    h.close();
+                }
+                hc.handler = null;
+            }
+        }
+
         pub fn cleanup(self: *Self, hc: *HandlerConn(H)) void {
             if (hc.handshake) |h| {
                 h.release();
@@ -1351,12 +1368,7 @@ pub fn ConnManager(comptime H: type, comptime MANAGE_HS: bool) type {
                 r.deinit();
             }
 
-            if (hc.handler) |*h| {
-                if (comptime std.meta.hasFn(H, "close")) {
-                    h.close();
-                }
-                hc.handler = null;
-            }
+            self.closeHandler(hc);
 
             if (hc.conn.compression) |c| {
                 c.writer.deinit();
@@ -1585,6 +1597,12 @@ pub const Conn = struct {
 
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
+
+        // closeSocket closes the fd under this lock. Once it has, the fd
+        // number may already belong to another connection or file.
+        if (@atomicLoad(bool, &self._fd_closed, .monotonic)) {
+            return error.Closed;
+        }
 
         var i: usize = 0;
         while (true) {
@@ -2285,6 +2303,70 @@ test "Worker: cleanupConn closes the socket and frees a partial message" {
     // the testing allocator fails the test if the reader's buffer leaked
     worker.cleanupConn(hc);
     try t.expectEqual(false, isOpenFd(socket));
+}
+
+// Records what its close() saw, for the cleanupConn ordering test.
+const CloseOrderHandler = struct {
+    conn: *Conn,
+
+    var fd_open_in_close = false;
+    var write_in_close_ok = false;
+
+    pub fn clientMessage(_: *CloseOrderHandler, _: []const u8) !void {}
+
+    pub fn close(self: *CloseOrderHandler) void {
+        fd_open_in_close = isOpenFd(self.conn.stream.socket.handle);
+        self.conn.writeText("bye") catch return;
+        write_in_close_ok = true;
+    }
+};
+
+test "Worker: cleanupConn closes the handler before the socket" {
+    var state = try WorkerState.init(t.io, t.allocator, .{});
+    defer state.deinit();
+
+    var worker = try Worker(CloseOrderHandler).init(t.io, t.allocator, &state);
+    defer worker.deinit();
+
+    var pair = t.SocketPair.init(.{});
+    defer pair.deinit();
+
+    const socket = pair.server.socket.handle;
+    const hc = try worker.createConn(socket, pair.server.socket.address, 0);
+    hc.handler = .{ .conn = &hc.conn };
+
+    CloseOrderHandler.fd_open_in_close = false;
+    CloseOrderHandler.write_in_close_ok = false;
+    worker.cleanupConn(hc);
+
+    try t.expectEqual(true, CloseOrderHandler.fd_open_in_close);
+    try t.expectEqual(true, CloseOrderHandler.write_in_close_ok);
+    try t.expectEqual(false, isOpenFd(socket));
+}
+
+test "Conn: writes fail once the socket is closed" {
+    var state = try WorkerState.init(t.io, t.allocator, .{});
+    defer state.deinit();
+
+    var worker = try Worker(TestHandler).init(t.io, t.allocator, &state);
+    defer worker.deinit();
+
+    var pair = t.SocketPair.init(.{});
+    defer pair.deinit();
+
+    const socket = pair.server.socket.handle;
+    const hc = try worker.createConn(socket, pair.server.socket.address, 0);
+    defer worker.releaseConn(hc);
+
+    hc.conn.closeSocket();
+
+    // Give the fd number to something else, as a new connection accepted on
+    // another thread would get it. A write to the closed conn must not reach it.
+    try t.expectEqual(socket, std.c.dup2(pair.client.socket.handle, socket));
+    defer _ = std.c.close(socket);
+
+    try t.expectError(error.Closed, hc.conn.writeText("leak"));
+    try t.expectError(error.Closed, hc.conn.writeBin("leak"));
 }
 
 test "Worker: releaseConn leaves the socket open" {
