@@ -428,7 +428,7 @@ pub fn main(init: std.process.Init) !void {
     .port = 9224,
     .host = "localhost",
   });
-  defer client.deinit();
+  errdefer client.deinit();
 
   // send the initial handshake request
   const request_path = "/ws";
