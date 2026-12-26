@@ -111,7 +111,18 @@ pub const Handshake = struct {
         // us some leeway into parsing it
         const separator = std.mem.indexOfScalar(u8, request_line, ' ') orelse return error.InvalidRequestLine;
         const method = request_line[0..separator];
-        const url = std.mem.trim(u8, request_line[separator + 1 .. request_line.len - 9], &ascii.whitespace);
+
+        const url = blk: {
+            const start = separator + 1;
+            const end = request_line.len - 9;
+            if (start >= end) {
+                return error.InvalidRequestLine;
+            }
+            break :blk std.mem.trim(u8, request_line[start..end], &ascii.whitespace);
+        };
+        if (url.len == 0) {
+            return error.InvalidRequestLine;
+        }
 
         return .{
             .key = key,
@@ -473,6 +484,7 @@ test "handshake: parse" {
         try t.expectError(error.MissingHeaders, testHandshake("GET / HTTP/1.1\r\nConnection:  upgrade\r\n\r\n", state));
         try t.expectError(error.MissingHeaders, testHandshake("GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", state));
         try t.expectError(error.MissingHeaders, testHandshake("GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\nsec-websocket-version:13\r\n\r\n", state));
+        try t.expectError(error.InvalidRequestLine, testHandshake("GET HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\nsec-websocket-version:13\r\nsec-websocket-key: 9000!\r\nCustom:  Header-Value\r\n\r\n", state));
     }
 
     {
